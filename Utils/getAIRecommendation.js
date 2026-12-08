@@ -1,56 +1,61 @@
+const generateText = require("./geminiText");
+
+/*
+  AI product search.
+  Sends a SHORT list (id, name, category, price, stock, rating, description snippet) to Gemini
+  and asks only for the matching product IDs, then returns the full product rows.
+  Asking for IDs instead of whole products keeps the answer small and easy to parse.
+
+  Signature kept as (req, res, UserPrompt, products) so the controller doesn't change.
+  It never writes to `res`; on failure it throws and the controller falls back to SQL results.
+*/
 const getAIRecommendation = async (req, res, UserPrompt, products) => {
-  const Api_key = process.env.GEMINI_API_KEY;
-  const URL = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${Api_key}`;
+  const catalogue = products.map((p) => ({
+    id: p.id,
+    name: p.name,
+    category: p.category,
+    price: Number(p.price),
+    stock: Number(p.stock),
+    rating: Number(p.ratings || 0),
+    about: String(p.description || "").slice(0, 160),
+  }));
+
+  const prompt = `You are the shopping assistant for Shop Mate, an online marketplace in Pakistan (prices in PKR).
+
+A shopper asked: "${String(UserPrompt).slice(0, 300)}"
+
+Here is the product catalogue as JSON:
+${JSON.stringify(catalogue)}
+
+Pick the products that best match what the shopper wants. Think about intent, not just exact words
+(e.g. "gift for mom" can match jewellery, skincare, home decor). Respect any budget or price limit
+in the request. Prefer in-stock products. Return at most 12, best match first.
+
+Answer with ONLY a JSON array of the matching product "id" strings, nothing else.
+Example: ["id-1","id-2"]. If nothing matches, answer [].`;
+
+  const text = await generateText(prompt, { maxTokens: 600, temperature: 0.2 });
+
+  // pull the first [...] out of the answer, even if the model added words or ```json fences
+  const match = text.replace(/```json|```/g, "").match(/\[[\s\S]*\]/);
+  if (!match) throw new Error("AI answer had no ID list");
+
+  let ids;
   try {
-    const geminiPrompt = `Here is a List of Available products
-${JSON.stringify(products, null, 2)}
-
-Based on the following user request, filter and suggest the best matching products:
-"${UserPrompt}"
-Only return the matching products in JSON format.
-`;
-    const response = await fetch(URL, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        contents: [
-          {
-            parts: [{ text: geminiPrompt }],
-          },
-        ],
-      }),
-    });
-    const data = await response.json();
-    console.log("Gemini Output", data);
-    const AiResponse =
-      data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || "";
-    const CleanedText = AiResponse.replace(/```json|```/g, "").trim();
-    if (!CleanedText) {
-      return res.status(500).json({
-        success: false,
-        message: "AI Response is empty or invalid",
-      });
-    }
-    let ParsedProduct;
-    try {
-      ParsedProduct = JSON.parse(CleanedText);
-    } catch (error) {
-      return res.status(500).json({
-        success: false,
-        message: "Failed to parse AI response",
-      });
-    }
-
-    return { success: true, products: ParsedProduct };
-  } catch (error) {
-    console.error("AI Error", error);
-    return res.status(500).json({
-      success: false,
-      message: "Internal Server Error",
-    });
+    ids = JSON.parse(match[0]);
+  } catch {
+    throw new Error("AI answer was not valid JSON");
   }
+  if (!Array.isArray(ids)) throw new Error("AI answer was not a list");
+
+  const byId = new Map(products.map((p) => [String(p.id), p]));
+  const picked = [];
+  for (const id of ids) {
+    const p = byId.get(String(id));
+    if (p && !picked.includes(p)) picked.push(p);
+  }
+
+  return { success: true, products: picked };
 };
 
 module.exports = getAIRecommendation;

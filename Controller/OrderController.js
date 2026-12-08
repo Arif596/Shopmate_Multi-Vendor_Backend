@@ -5,6 +5,8 @@ const {
   errorMiddleware,
 } = require("../Middlewares/errorMiddlewares");
 const generatePaymentIntents = require("../Utils/generatePaymentIntent");
+const { stampCommissionRates } = require("../Utils/vendorPlan");
+const { syncBuyerPayments } = require("../Utils/markOrderPaid");
 const placeNewOrder = catchAsyncError(async (req, res, next) => {
   const {
     full_name,
@@ -94,6 +96,12 @@ const placeNewOrder = catchAsyncError(async (req, res, next) => {
     )} RETURNING *`,
     values,
   );
+  // Save today's commission rate on every item (a later plan change won't touch it)
+  try {
+    await stampCommissionRates(orderId);
+  } catch (e) {
+    console.error("Commission rate not saved for order", orderId, e.message);
+  }
   //   Shipping data insert
   await database.query(
     `INSERT INTO shipping_info(order_id,full_name,state,city,country,address,pincode,phone) VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
@@ -245,6 +253,13 @@ const SingleFetchProduct = catchAsyncError(async (req, res, next) => {
 // });
 // Fetch My Order - Using LATERAL join correctly
 const FetchMyProduct = catchAsyncError(async (req, res, next) => {
+  // Paid orders appear here only after Stripe confirms. On localhost the webhook can't
+  // reach us, so check this buyer's recent pending payments with Stripe first.
+  try {
+    await syncBuyerPayments(req.user.id);
+  } catch (e) {
+    console.error("Payment sync skipped:", e.message);
+  }
   const resultFetchedProduct = await database.query(
     `SELECT 
       o.*,

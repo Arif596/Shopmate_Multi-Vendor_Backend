@@ -4,6 +4,13 @@ const database = require("../Database/db");
 const cloudinary = require("cloudinary").v2;
 const StopKey = require("../Utils/stopwords");
 const getAIRecommendation = require("../Utils/getAIRecommendation");
+const { ensureVendorSchema } = require("../Utils/vendorPlan");
+
+// admin panel sees every product; shoppers don't see products of suspended vendors
+const cleanUrl = (u) => (u || "").trim().replace(/\/+$/, "");
+const isAdminPanel = (req) =>
+  Boolean(process.env.DASHBOARD_URL) && cleanUrl(req.headers.origin) === cleanUrl(process.env.DASHBOARD_URL);
+const HIDE_SUSPENDED = "p.created_by NOT IN (SELECT id FROM users WHERE is_suspended = true)";
 const createProduct = catchAsyncError(async (req, res, next) => {
   const { name, description, category, price, stock } = req.body;
   const created_by = req.user.id;
@@ -48,6 +55,8 @@ const createProduct = catchAsyncError(async (req, res, next) => {
 
 // FetchAllProduct
 const FetchAllProduct = catchAsyncError(async (req, res, next) => {
+  await ensureVendorSchema();
+  const hideSuspended = !isAdminPanel(req);
   const { availability, category, price, search, ratings } = req.query;
   const page = parseInt(req.query.page) || 1;
   const limit = 10;
@@ -58,30 +67,30 @@ const FetchAllProduct = catchAsyncError(async (req, res, next) => {
   let paginationPlaceholder = {};
   // Product filter by Availability
   if (availability === "in-stock") {
-    newCondition.push(`stock >5`);
+    newCondition.push(`p.stock >5`);
   } else if (availability === "limited") {
-    newCondition.push(`stock>0 AND stock<=5`);
+    newCondition.push(`p.stock>0 AND p.stock<=5`);
   } else if (availability === "out-of-stock") {
-    newCondition.push(`stock=0`);
+    newCondition.push(`p.stock=0`);
   }
   // Product filter by Price
   if (price) {
     const [minPrice, maxPrice] = price.split("-");
     if (minPrice && maxPrice) {
-      newCondition.push(`price BETWEEN $${index} AND $${index + 1}`);
+      newCondition.push(`p.price BETWEEN $${index} AND $${index + 1}`);
       value.push(minPrice, maxPrice);
       index += 2;
     }
   }
   // Product filter by Category
   if (category) {
-    newCondition.push(`category ILIKE $${index}`);
+    newCondition.push(`p.category ILIKE $${index}`);
     value.push(`%${category}%`);
     index++;
   }
   // Product filter by rating
   if (ratings) {
-    newCondition.push(`ratings>= $${index}`);
+    newCondition.push(`p.ratings>= $${index}`);
     value.push(ratings);
     index++;
   }
@@ -93,6 +102,7 @@ const FetchAllProduct = catchAsyncError(async (req, res, next) => {
     value.push(`%${search}%`);
     index++;
   }
+  if (hideSuspended) newCondition.push(HIDE_SUSPENDED);
   const WHERECLAUSE = newCondition.length
     ? `WHERE ${newCondition.join(" AND ")}`
     : "";
@@ -110,30 +120,42 @@ const FetchAllProduct = catchAsyncError(async (req, res, next) => {
   index++;
 
   // Fetch with Review
-  const query = `SELECT p.*,COUNT(r.id)
-  AS review_count FROM products p LEFT JOIN
-   reviews r ON p.id=r.product_id ${WHERECLAUSE}
-   GROUP BY p.id
+  const query = `SELECT p.*, COUNT(r.id) AS review_count, u.id AS vendor_id,
+  COALESCE(NULLIF(u.store_name, ''), u.name) AS store_name,
+  u.role AS seller_role
+  FROM products p
+  LEFT JOIN reviews r ON p.id=r.product_id
+  LEFT JOIN users u ON u.id = p.created_by
+   ${WHERECLAUSE}
+   GROUP BY p.id, u.id
    ORDER BY p.created_at DESC
    LIMIT ${paginationPlaceholder.limit}
    OFFSET ${paginationPlaceholder.offset}`;
   const result = await database.query(query, value);
   // //Query for  Fetching new Product
-  const newProductsQuery = `SELECT p.*, COUNT(r.id) AS review_count
+  const newProductsQuery = `SELECT p.*, COUNT(r.id) AS review_count, u.id AS vendor_id,
+  COALESCE(NULLIF(u.store_name, ''), u.name) AS store_name,
+  u.role AS seller_role
 FROM products p
 LEFT JOIN reviews r ON p.id = r.product_id
+LEFT JOIN users u ON u.id = p.created_by
 WHERE p.created_at >= NOW() - INTERVAL '30 days'
-GROUP BY p.id
+  ${hideSuspended ? `AND ${HIDE_SUSPENDED}` : ""}
+GROUP BY p.id, u.id
 ORDER BY p.created_at DESC
 LIMIT 9
 `;
   const newProductResult = await database.query(newProductsQuery);
   // //Query for  Fetching Top Rated Product
-  const TopRatedProduct = `SELECT p.*, COUNT(r.id) AS review_count
+  const TopRatedProduct = `SELECT p.*, COUNT(r.id) AS review_count, u.id AS vendor_id,
+  COALESCE(NULLIF(u.store_name, ''), u.name) AS store_name,
+  u.role AS seller_role
   FROM products p
   LEFT JOIN reviews r ON p.id = r.product_id
+  LEFT JOIN users u ON u.id = p.created_by
   WHERE p.ratings >= 4.5
-  GROUP BY p.id
+    ${hideSuspended ? `AND ${HIDE_SUSPENDED}` : ""}
+  GROUP BY p.id, u.id
   ORDER BY p.ratings DESC,p.created_at DESC
   LIMIT 8`;
   const TopratedProductResult = await database.query(TopRatedProduct);
@@ -230,6 +252,7 @@ const DeleteProduct = catchAsyncError(async (req, res, next) => {
 });
 // Fetch Single Product
 const SingleProduct = catchAsyncError(async (req, res, next) => {
+  await ensureVendorSchema();
   const { productId } = req.params;
   console.log("Fetching product ID:", productId);
   const result = await database.query(
@@ -237,7 +260,7 @@ const SingleProduct = catchAsyncError(async (req, res, next) => {
     `SELECT p.*, COALESCE(json_agg(       
     json_build_object(
     'review_id',r.id,
-    'rating',r.ratings,
+    'rating',r.rating,
     'comment',r.comment,
     'reviewer',json_build_object(
     'id',u.id,
@@ -246,10 +269,19 @@ const SingleProduct = catchAsyncError(async (req, res, next) => {
     )
     ))
     FILTER (WHERE r.id IS NOT NULL),'[]'
-    ) AS reviews FROM products p LEFT JOIN  reviews r ON p.id=r.product_id
+    ) AS reviews,
+    json_build_object(
+      'id', v.id,
+      'store_name', COALESCE(NULLIF(v.store_name, ''), v.name),
+      'role', v.role,
+      'logo', v.store_logo,
+      'city', v.store_city
+    ) AS seller
+    FROM products p LEFT JOIN  reviews r ON p.id=r.product_id
      LEFT JOIN users u ON r.user_id=u.id
+     LEFT JOIN users v ON v.id = p.created_by
      WHERE p.id=$1
-     GROUP BY p.id `,
+     GROUP BY p.id, v.id `,
     [productId],
   );
   console.log("Query result rows:", result.rows.length);
@@ -326,14 +358,14 @@ const postReview = catchAsyncError(async (req, res, next) => {
   if (isAlreadyReviewed.rows.length > 0) {
     // Update existing review
     review = await database.query(
-      `UPDATE reviews SET ratings = $1, comment = $2 
+      `UPDATE reviews SET rating = $1, comment = $2 
        WHERE product_id = $3 AND user_id = $4 RETURNING *`,
       [ratings, comments, productId, req.user.id],
     );
   } else {
     // Insert new review - make sure column names match your table
     review = await database.query(
-      `INSERT INTO reviews (product_id, user_id, comment, ratings) 
+      `INSERT INTO reviews (product_id, user_id, comment, rating) 
        VALUES($1, $2, $3, $4) RETURNING *`,
       [productId, req.user.id, comments, ratings],
     );
@@ -341,7 +373,7 @@ const postReview = catchAsyncError(async (req, res, next) => {
 
   // Update product average rating - FIXED: use 'ratings' column
   const allReview = await database.query(
-    `SELECT AVG(ratings) AS avg_rating FROM reviews WHERE product_id = $1`,
+    `SELECT AVG(rating) AS avg_rating FROM reviews WHERE product_id = $1`,
     [productId],
   );
 
@@ -381,7 +413,7 @@ const DeleteReview = catchAsyncError(async (req, res, next) => {
   console.log("Deleted review:", result.rows[0]);
   // Update product average rating - FIXED: use 'ratings' column
   const allReview = await database.query(
-    `SELECT AVG(ratings) AS avg_rating FROM reviews WHERE product_id = $1`,
+    `SELECT AVG(rating) AS avg_rating FROM reviews WHERE product_id = $1`,
     [productId],
   );
   const newAvgRating = allReview.rows[0].avg_rating || 0;
@@ -401,67 +433,82 @@ const DeleteReview = catchAsyncError(async (req, res, next) => {
 
 // productController.js - Update this function
 const fetchAIFilteredProducts = catchAsyncError(async (req, res, next) => {
-  const { UserPrompt } = req.body;
-  console.log(UserPrompt);
-
+  const UserPrompt = String(req.body?.UserPrompt || "").trim();
   if (!UserPrompt) {
     return next(new ErrorHandler("Please Provide Valid Prompt", 400));
   }
 
-  const FilterKeyword = (query) => {
-    return query
-      .toLowerCase()
-      .replace(/[^\w\s]/g, "")
-      .split(/\s+/)
-      .filter((word) => !StopKey.has(word))
-      .map((word) => `%${word}%`);
-  };
+  const keywords = UserPrompt.toLowerCase()
+    .replace(/[^\w\s]/g, "")
+    .split(/\s+/)
+    .filter((word) => word && !StopKey.has(word))
+    .map((word) => `%${word}%`);
 
-  const keywords = FilterKeyword(UserPrompt);
-  console.log("All Keywords", keywords);
-  console.log("UserPrompt", UserPrompt);
+  await ensureVendorSchema();
 
-  // Step 1: Basic SQL Filtering
-  const result = await database.query(
-    `SELECT * FROM products WHERE name ILIKE ANY($1)
-    OR description ILIKE ANY($1)
-    OR category ILIKE ANY($1)
-    LIMIT 200 `,
-    [keywords],
-  );
+  // Step 1: products whose name / description / category contain a keyword
+  let candidates = [];
+  if (keywords.length) {
+    const r = await database.query(
+      `SELECT * FROM products p
+       WHERE (name ILIKE ANY($1) OR description ILIKE ANY($1) OR category ILIKE ANY($1))
+         AND ${HIDE_SUSPENDED}
+       LIMIT 150`,
+      [keywords],
+    );
+    candidates = r.rows;
+  }
 
-  const filteredResult = result.rows;
+  // Requests like "gift for my mother" share no words with product names,
+  // so let the AI look through the newest in-stock products instead.
+  if (candidates.length < 5) {
+    const r = await database.query(
+      `SELECT * FROM products p
+       WHERE ${HIDE_SUSPENDED}
+       ORDER BY (p.stock > 0) DESC, p.created_at DESC
+       LIMIT 150`,
+    );
+    const seen = new Set(candidates.map((p) => p.id));
+    candidates = [...candidates, ...r.rows.filter((p) => !seen.has(p.id))];
+  }
 
-  if (filteredResult.length === 0) {
+  if (candidates.length === 0) {
     return res.status(200).json({
       success: true,
       message: "No Product Found matching Your Prompt",
       products: [],
-      keywords: keywords,
+      keywords,
     });
   }
 
-  // Step 2: AI Filtering - Remove req, res parameters
+  // Step 2: AI picks the best matches
   try {
-    const aiResult = await getAIRecommendation(UserPrompt, filteredResult);
-
+    const aiResult = await getAIRecommendation(req, res, UserPrompt, candidates);
     return res.status(200).json({
-      success: aiResult.success,
-      message: "AI Filtered Product",
+      success: true,
+      message: aiResult.products.length ? "AI Filtered Product" : "No Product Found matching Your Prompt",
       products: aiResult.products,
-      keywords: keywords,
+      keywords,
       count: aiResult.products.length,
     });
   } catch (error) {
-    console.error("AI Processing Error:", error);
-
-    // Fallback: return SQL filtered results
+    console.error("AI Processing Error:", error.message);
+    // Fallback: keyword matches only (never the whole catalogue)
+    const keywordMatches = keywords.length
+      ? candidates.filter((p) =>
+          keywords.some((k) => {
+            const w = k.slice(1, -1);
+            return [p.name, p.description, p.category].some((f) => String(f || "").toLowerCase().includes(w));
+          }),
+        )
+      : [];
     return res.status(200).json({
       success: true,
       message: "Products found (AI filtering skipped)",
-      products: filteredResult,
-      keywords: keywords,
-      count: filteredResult.length,
+      aiError: error.message,
+      products: keywordMatches,
+      keywords,
+      count: keywordMatches.length,
     });
   }
 });

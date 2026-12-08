@@ -173,11 +173,17 @@ const wishlistRoutes = require("./Routes/wishlistRoutes");
 const SubscribeEmail = require("./Routes/subscribeRoutes");
 const ContactRoutes = require("./Routes/contactRoutes");
 const vendorRequestRoutes = require("./Routes/vendorRequestRoutes");
+const subscriptionRoutes = require("./Routes/subscriptionRoutes");
+const adminMarketRoutes = require("./Routes/adminMarketRoutes");
+const paymentConfirmRoutes = require("./Routes/paymentConfirmRoutes");
+const markOrderPaid = require("./Utils/markOrderPaid");
+
+const storeRoutes = require("./Routes/storeRoutes");
 const Stripe = require("stripe");
 const stripe = Stripe(process.env.STRIPE_SECRET_KEY);
+const vendorRoutes = require("./Routes/vendorRoutes");
 const database = require("./Database/db");
 const app = express();
-
 const isProduction =
   process.env.NODE_ENV === "production" || process.env.DB_MODE === "live";
 
@@ -264,39 +270,13 @@ app.post(
     if (events.type === "payment_intent.succeeded") {
       const paymentIntentId = events.data.object.id;
       console.log("Payment succeeded for:", paymentIntentId);
-
       try {
-        const updatedPaymentStatus = "Paid";
-        const paymentTableUpdateStatus = await database.query(
-          `UPDATE payments SET payment_status=$1 WHERE payment_intent_id=$2 RETURNING *`,
-          [updatedPaymentStatus, paymentIntentId],
-        );
-
-        if (paymentTableUpdateStatus.rows.length === 0) {
+        const { updated, orderId } = await markOrderPaid(paymentIntentId);
+        if (!orderId) {
           console.log("Payment not found in DB for intent:", paymentIntentId);
           return res.status(404).send("Payment not found in DB");
         }
-
-        await database.query(
-          `UPDATE orders SET Paid_at=NOW() WHERE id=$1 RETURNING *`,
-          [paymentTableUpdateStatus.rows[0].order_id],
-        );
-
-        // Reduce Stock for Each Product
-        const orderId = paymentTableUpdateStatus.rows[0].order_id;
-        const { rows: orderedItem } = await database.query(
-          `SELECT product_id, quantity FROM order_items WHERE order_id=$1`,
-          [orderId],
-        );
-
-        for (const item of orderedItem) {
-          await database.query(
-            `UPDATE products SET stock=stock - $1 WHERE id=$2`,
-            [item.quantity, item.product_id],
-          );
-        }
-
-        console.log("Payment and order updated successfully");
+        console.log(updated ? "Payment and order updated successfully" : "Order was already marked paid");
       } catch (error) {
         console.error("Database error:", error);
         return res.status(500).send(`Error updating payment: ${error.message}`);
@@ -361,6 +341,12 @@ app.use("/api/v1/wishlist", wishlistRoutes);
 app.use("/api/v1/email", SubscribeEmail);
 app.use("/api/v1/contact", ContactRoutes);
 app.use("/api/v1/vendor-requests", vendorRequestRoutes);
+app.use("/api/v1/vendor", vendorRoutes);
+app.use("/api/v1/subscription", subscriptionRoutes);
+app.use("/api/v1/admin-market", adminMarketRoutes);
+app.use("/api/v1/payments", paymentConfirmRoutes);
+
+app.use("/api/v1/stores", storeRoutes);
 
 // ---------------- Database init ----------------
 // Production mein sirf live, local development mein local + live dono

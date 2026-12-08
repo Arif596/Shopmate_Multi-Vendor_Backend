@@ -15,8 +15,18 @@ async function createUserTable() {
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
         `;
-
     await database.query(query);
+
+    // Store (shop) details for vendors. Safe to run every time:
+    // existing tables just get the new columns, existing data is untouched.
+    await database.query(`
+      ALTER TABLE users
+        ADD COLUMN IF NOT EXISTS store_name VARCHAR(60) DEFAULT NULL,
+        ADD COLUMN IF NOT EXISTS store_description VARCHAR(300) DEFAULT NULL,
+        ADD COLUMN IF NOT EXISTS store_city VARCHAR(60) DEFAULT NULL,
+        ADD COLUMN IF NOT EXISTS store_logo JSONB DEFAULT NULL;
+    `);
+
     console.log("Users table created successfully");
   } catch (error) {
     console.log("Error creating user table:", error);
